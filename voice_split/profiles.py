@@ -20,6 +20,18 @@ def _unit(embedding: np.ndarray) -> np.ndarray:
     return vector / length
 
 
+def reference_decay():
+    """Retention per accepted update; elapsed silence does not age a reference."""
+    value = float(os.getenv("VOICE_SPLIT_REFERENCE_DECAY", ".8"))
+    if not np.isfinite(value) or not 0 <= value < 1:
+        raise ValueError("VOICE_SPLIT_REFERENCE_DECAY must be between zero (inclusive) and one (exclusive).")
+    return value
+
+
+def recent_reference(previous, current, decay):
+    return _unit(decay * _unit(previous) + (1 - decay) * _unit(current))
+
+
 class ProfileStore:
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / "profiles.json"
@@ -29,6 +41,7 @@ class ProfileStore:
         if not 0 <= self.threshold <= 1 or not 0 <= self.margin <= 1:
             raise ValueError("Speaker threshold and margin must be between zero and one.")
         self._lock = RLock()
+        self.decay = reference_decay()
         self._profiles = json.loads(self.path.read_text()) if self.path.exists() else []
         for profile in self._profiles:
             _unit(profile["vector_sum"])
@@ -64,8 +77,9 @@ class ProfileStore:
                 profile = {"id": str(uuid4()), "name": name, "samples": 1, "vector_sum": vector.tolist()}
                 profiles.append(profile)
             else:
-                combined = np.asarray(profile["vector_sum"]) + vector
-                _unit(combined)
+                # Normalize legacy sums so their historical sample count cannot
+                # overwhelm fresh evidence. samples remains a lifetime count.
+                combined = recent_reference(profile["vector_sum"], vector, self.decay)
                 profile["vector_sum"] = combined.tolist()
                 profile["samples"] += 1
             self._save(profiles)

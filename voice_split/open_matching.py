@@ -4,7 +4,7 @@ import os
 
 import numpy as np
 
-from .profiles import _unit
+from .profiles import _unit, recent_reference, reference_decay
 
 STRONG_MATCH = .8
 
@@ -13,6 +13,7 @@ class MeetingMatcher:
     def __init__(self, engines, profiles, store):
         self.engines, self.profiles, self.store = engines, profiles, store
         self.model = getattr(engines, "speaker_name", "test-unspecified")
+        self.decay = reference_decay()
         self.threshold = float(os.getenv("VOICE_SPLIT_OPEN_THRESHOLD", str(profiles.threshold)))
         self.margin = float(os.getenv("VOICE_SPLIT_OPEN_MARGIN", ".08"))
         self.unknown_threshold = float(os.getenv("VOICE_SPLIT_UNKNOWN_THRESHOLD", ".65"))
@@ -39,7 +40,12 @@ class MeetingMatcher:
     def assess_scores(self, samples, participant_ids):
         return self._identify(None, samples, participant_ids, create_unknown=False, include_scores=True)
 
-    def _identify(self, room_id, samples, participant_ids, *, create_unknown, mature=False, include_scores=False):
+    def refresh_unknown(self, room_id, samples, participant_ids, unknown_id=None):
+        """Refresh accepted existing evidence without minting an unseen identity."""
+        return self._identify(room_id, samples, participant_ids, create_unknown=True, existing_only=True,
+                              expected_unknown=unknown_id)
+
+    def _identify(self, room_id, samples, participant_ids, *, create_unknown, mature=False, include_scores=False, existing_only=False, expected_unknown=None):
         samples = np.asarray(samples)
         if samples.ndim != 1:
             samples = np.empty(0)
@@ -108,7 +114,8 @@ class MeetingMatcher:
             else:
                 info.update(reason="ambiguous_unknown", confidence="unavailable", unknown_similarity=similarity)
             return result
-        number, similarity = self._unknown(room_id, vector)
+        number, similarity = self._unknown(room_id, vector, update=duration >= 2, allow_create=not existing_only,
+                                           expected_unknown=expected_unknown)
         if number is not None:
             result.update(speaker=f"Unknown speaker {number}", unknown_id=f"unknown-{number}")
         info.update(confidence="low", unknown_similarity=similarity)
@@ -121,17 +128,27 @@ class MeetingMatcher:
                        for number, encoded in rows
                        if len(saved := json.loads(encoded)) == len(vector)], reverse=True)
 
-    def _unknown(self, room_id, vector):
+    def _unknown(self, room_id, vector, *, update=False, allow_create=True, expected_unknown=None):
         with self.store.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             self.store._require_room(db, room_id)
             rows = db.execute("SELECT number,vector FROM unknown_voices WHERE room_id=? ORDER BY number", (room_id,)).fetchall()
             scores = self._scores(db, room_id, vector)
             if scores and scores[0][0] >= self.unknown_threshold:
+                if expected_unknown is not None and expected_unknown != f"unknown-{scores[0][1]}":
+                    return None, scores[0][0]
                 if len(scores) > 1 and scores[0][0] - scores[1][0] < self.margin:
                     return None, scores[0][0]  # Insufficient evidence to distinguish existing unknowns.
+                # Only strong, separated evidence may move a reference. Weak
+                # matches can reuse an identity without teaching it the wrong voice.
+                if (update and scores[0][0] >= max(STRONG_MATCH, self.unknown_threshold)
+                        and (len(scores) == 1 or scores[0][0] - scores[1][0] >= max(.15, self.margin))):
+                    encoded = next(row[1] for row in rows if row[0] == scores[0][1])
+                    refreshed = recent_reference(json.loads(encoded), vector, self.decay)
+                    db.execute("UPDATE unknown_voices SET vector=? WHERE room_id=? AND number=? AND model=?",
+                               (json.dumps(refreshed.tolist()), room_id, scores[0][1], self.model))
                 return scores[0][1], scores[0][0]
-            if len(rows) >= 64:
+            if not allow_create or len(rows) >= 64:
                 return None, None
             number = max((row[0] for row in rows), default=0) + 1
             db.execute("INSERT INTO unknown_voices (room_id,number,vector,model) VALUES (?,?,?,?)",

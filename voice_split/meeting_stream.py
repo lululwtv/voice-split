@@ -5,7 +5,7 @@ import numpy as np
 
 from .audio import SAMPLE_RATE
 from .identification import MIN_SPEECH_SECONDS
-from .profiles import _unit
+from .profiles import _unit, recent_reference
 from .open_matching import STRONG_MATCH
 
 # Forward evidence starts where a probe's words start, so it can challenge the
@@ -44,6 +44,8 @@ class MeetingStream:
         self.anchor, self.anchored = None if forward is None else _unit(forward), 0
         self.identity = self.challenger = self.named_challenger = None
         self.aliases = set()
+        self.since_anchor = 0
+        self.since_reference = 0
 
     def _resolve(self, identity):
         self.identity = identity
@@ -108,6 +110,8 @@ class MeetingStream:
         if self.until is not None and start - self.until > 1.5:
             self._start_track()
         self.until = end
+        self.since_anchor += len(speech)
+        self.since_reference += len(speech)
         if self.identity and self.identity.get("profile_id") not in (None, *participants):
             self._start_track()
         named = self.matcher.assess(self.room_id, speech, participants) if participants else None
@@ -157,13 +161,21 @@ class MeetingStream:
             self._settle()
             self.audio = np.concatenate([self.audio, speech])[-TRACK_SECONDS * SAMPLE_RATE:]
             if vector is not None and not self.anchored:
-                self.forward = vector if self.forward is None else self.forward + vector
+                self.forward = vector if self.forward is None else recent_reference(self.forward, vector, self.matcher.decay)
                 self.anchor = _unit(self.forward)
         # Once the track has enough of its own speech, compare against that instead of forward probes.
-        if len(self.audio) >= MIN_SPEECH_SECONDS * SAMPLE_RATE and len(self.audio) - self.anchored >= SAMPLE_RATE:
+        if len(self.audio) >= MIN_SPEECH_SECONDS * SAMPLE_RATE and self.since_anchor >= SAMPLE_RATE:
             own = self._embed(self.audio)
             if own is not None:
                 self.anchor, self.anchored = own, len(self.audio)
+                self.since_anchor = 0
+        # Use disjoint recent speech blocks to refresh persistent unknown evidence.
+        # assess() remains read-only and continuity alone never trains named profiles.
+        if (self.identity and self.identity.get("unknown_id")
+                and self.since_reference >= MIN_SPEECH_SECONDS * SAMPLE_RATE):
+            recent = self.audio[-MIN_SPEECH_SECONDS * SAMPLE_RATE:]
+            self.matcher.refresh_unknown(self.room_id, recent, participants, self.identity["unknown_id"])
+            self.since_reference = 0
         seconds = len(self.audio) / SAMPLE_RATE
         if self.identity is None:
             match = self._recall(participants) if self.voices and seconds >= 1 else {}
@@ -175,6 +187,7 @@ class MeetingStream:
                     match = {}
             if match.get("profile_id") or match.get("unknown_id"):
                 self._resolve(match)
+                self.since_reference = 0
         if self.identity is None:
             return self._pending("accumulating_speech", seconds, self.track_id)
         return {**self.identity, "track_id": self.track_id, "score": None,
